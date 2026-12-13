@@ -1,0 +1,219 @@
+name: build-a05m-screenoc
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-screenoc.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
+  KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 bc bison flex libssl-dev libelf-dev zlib1g-dev dwarves
+
+      - name: Fetch kernel source
+        run: |
+          git init -q k
+          git -C k fetch -q --depth 1 "$KSRC_REPO" "$KSRC_COMMIT"
+          git -C k checkout -q FETCH_HEAD
+
+      - name: Write module source
+        run: |
+          mkdir oc
+          echo 'obj-m := a05_screenoc.o' > oc/Makefile
+          cat > oc/a05_screenoc.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Galaxy A05 with the Xinxian ICNL9916C panel: raise the refresh rate by
+           * shortening the vertical front porch. The DSI link speed is not changed.
+           */
+          #include <linux/kprobes.h>
+          #include <linux/module.h>
+          #include <drm/drm_modes.h>
+
+          static unsigned int hz = 65;
+          module_param(hz, uint, 0400);
+          MODULE_PARM_DESC(hz, "refresh rate, 61-65");
+
+          /* drm_mode_probed_add(connector, mode): edit the panel's mode as it is listed */
+          static int raise_rate(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct drm_display_mode *m = (struct drm_display_mode *)regs->regs[1];
+          	unsigned int vtotal;
+
+          	/* Only this panel's stock 60 Hz mode */
+          	if (!m || m->clock != 104082 || m->hdisplay != 720 || m->htotal != 950 ||
+          	    m->vdisplay != 1600 || m->vtotal != 1826)
+          		return 0;
+
+          	vtotal = 104082000 / (950 * hz);
+          	m->vsync_start = vtotal - 36;	/* sync 4 + back porch 32 */
+          	m->vsync_end = vtotal - 32;
+          	m->vtotal = vtotal;
+          	pr_info("a05_screenoc: %u Hz, front porch %u\n", hz, vtotal - 36 - 1600);
+          	return 0;
+          }
+
+          static struct kprobe hook = {
+          	.symbol_name = "drm_mode_probed_add",
+          	.pre_handler = raise_rate,
+          };
+
+          static int __init oc_init(void)
+          {
+          	if (hz < 61 || hz > 65)
+          		return -EINVAL;
+          	return register_kprobe(&hook);
+          }
+
+          static void __exit oc_exit(void)
+          {
+          	unregister_kprobe(&hook);
+          }
+
+          module_init(oc_init);
+          module_exit(oc_exit);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("Galaxy A05 screen refresh rate");
+          EOF
+
+      - name: Prepare kernel headers
+        env:
+          KERNEL_ZIP: https://github.com/${{ github.repository }}/releases/download/susfs-3/A05-ReSukiSU-SUSFS-6.6.163.zip
+        run: |
+          curl -fsSL -o kernel.zip "$KERNEL_ZIP"
+          cd k
+          mkdir out
+          # Config and symbol checksums come from the kernel that runs on the phone
+          python3 - ../kernel.zip <<'PY'
+          import gzip, zipfile
+          import sys, re, struct, zlib
+
+          def read(d):
+              ver = re.search(rb'Linux version 6\.[^\n]*', d).group(0).decode()
+              i = d.find(b'IKCFG_ST')
+              cfg = zlib.decompressobj(31).decompress(d[i + 8:]).decode() if i >= 0 else None
+              words = memoryview(d[:len(d) & ~3]).cast('i')
+              targets = {m.start() + 1 for m in re.finditer(rb'\x00module_layout\x00', d)}
+
+              def name(entry):
+                  if entry < 0 or entry + 12 > len(d):
+                      return None
+                  off = entry + 4 + struct.unpack_from('<i', d, entry + 4)[0]
+                  if not 0 < off < len(d):
+                      return None
+                  end = d.find(b'\x00', off, off + 128)
+                  s = d[off:end]
+                  return s.decode() if end > off and re.fullmatch(rb'[A-Za-z_][A-Za-z0-9_.]*', s) else None
+
+              for i, v in enumerate(words):
+                  if i * 4 + v in targets and name(i * 4 - 4) == 'module_layout':
+                      start = end = i * 4 - 4
+                      while name(start - 12): start -= 12
+                      while name(end): end += 12
+                      n = (end - start) // 12
+                      if n < 1000:
+                          continue
+                      crcs = struct.unpack_from('<%dI' % n, d, end)
+                      return ver, cfg, {name(start + 12 * k): crcs[k] for k in range(n)}
+              raise SystemExit('export table not found')
+
+          d = gzip.decompress(zipfile.ZipFile(sys.argv[1]).read('Image.gz'))
+          ver, cfg, crc = read(d)
+          assert cfg and len(crc) > 10000, len(crc)
+          open('out/.config', 'w').write(cfg)
+          with open('../Module.symvers', 'w') as f:
+              for name, value in crc.items():
+                  f.write(f'0x{value:08x}\t{name}\tvmlinux\tEXPORT_SYMBOL\t\n')
+          print(ver)
+          print(len(crc), 'symbols, module_layout', hex(crc['module_layout']))
+          PY
+          M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM=-18 LOCALVERSION=)
+          "${M[@]}" olddefconfig
+          grep -x CONFIG_DEBUG_INFO_BTF_MODULES=y out/.config
+          "${M[@]}" modules_prepare
+          cp ../Module.symvers out/
+
+      - name: Build module
+        run: |
+          make -C k O=out ARCH=arm64 LLVM=-18 LOCALVERSION= M="$GITHUB_WORKSPACE/oc" modules
+          llvm-strip-18 --strip-debug oc/a05_screenoc.ko
+
+      - name: Package KernelSU module
+        run: |
+          mkdir ksu
+          cp oc/a05_screenoc.ko ksu/
+
+          cat > ksu/module.prop <<'EOF'
+          id=a05_screenoc
+          name=A05 Screen OC
+          version=v1.0
+          versionCode=1
+          author=7th8yuu
+          description=Màn hình 65 Hz (chỉ panel Xinxian ICNL9916C). Xem lệnh thử trong post-fs-data.sh
+          EOF
+
+          cat > ksu/config.sh <<'EOF'
+          HZ=65   # 61 đến 65
+          EOF
+
+          cat > ksu/customize.sh <<'EOF'
+          ls /sys/bus/mipi-dsi/drivers/n28_icnl9916c_dsi_vdo_hdp_xinxian_hkc/*dsi* >/dev/null 2>&1 ||
+            abort "! Sai loại màn hình, không cài"
+          ui_print "- Chưa bật gì. Thử 1 lần: touch /data/adb/modules/a05_screenoc/try rồi khởi động lại"
+          EOF
+
+          cat > ksu/post-fs-data.sh <<'EOF'
+          # Thử một lần:  touch /data/adb/modules/a05_screenoc/try   rồi khởi động lại
+          # Giữ luôn:     touch /data/adb/modules/a05_screenoc/keep
+          # Tắt:          rm /data/adb/modules/a05_screenoc/keep      rồi khởi động lại
+          MODDIR=${0%/*}
+          . "$MODDIR/config.sh"
+
+          if [ -f "$MODDIR/try" ]; then
+            # xoá cờ TRƯỚC khi nạp: lần khởi động sau chắc chắn về 60 Hz
+            rm -f "$MODDIR/try"
+            sync
+          elif [ -f "$MODDIR/keep" ]; then
+            if [ -f "$MODDIR/loading" ]; then
+              rm -f "$MODDIR/keep" "$MODDIR/loading"
+              echo "$(date): lần trước khởi động dở, đã tắt" >> "$MODDIR/log.txt"
+              exit 0
+            fi
+            touch "$MODDIR/loading"
+            sync
+          else
+            exit 0
+          fi
+
+          insmod "$MODDIR/a05_screenoc.ko" hz=$HZ 2>> "$MODDIR/log.txt"
+          EOF
+
+          cat > ksu/service.sh <<'EOF'
+          MODDIR=${0%/*}
+          [ -f "$MODDIR/loading" ] || exit 0
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          sleep 120
+          rm -f "$MODDIR/loading"
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a05_screenoc-ksu
+          path: ksu/
