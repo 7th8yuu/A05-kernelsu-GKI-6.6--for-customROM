@@ -159,28 +159,61 @@ jobs:
           EOF
 
       - name: Prepare kernel headers
+        env:
+          KERNEL_ZIP: https://github.com/${{ github.repository }}/releases/download/susfs-3/A05-ReSukiSU-SUSFS-6.6.163.zip
         run: |
+          curl -fsSL -o kernel.zip "$KERNEL_ZIP"
           cd k
-          M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM=-18 LOCALVERSION=)
-          "${M[@]}" gki_defconfig
-          scripts/config --file out/.config -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO
-          "${M[@]}" olddefconfig
-          "${M[@]}" modules_prepare
-          # Symbol checksums the phone's kernel expects, taken from the GKI ABI file
-          python3 - <<'PY'
-          import re
-          s = open('android/abi_gki_aarch64.stg').read()
-          n = 0
-          with open('out/Module.symvers', 'w') as f:
-              for block in re.findall(r'\nelf_symbol \{(.*?)\n\}', s, re.S):
-                  name = re.search(r'name: "([^"]+)"', block)
-                  crc = re.search(r'crc: (0x[0-9a-f]+)', block)
-                  if name and crc:
-                      f.write(f'{crc[1]}\t{name[1]}\tvmlinux\tEXPORT_SYMBOL\t\n')
-                      n += 1
-          assert n > 5000, n
-          print(n, 'symbols')
+          mkdir out
+          # Config and symbol checksums come from the kernel that runs on the phone
+          python3 - ../kernel.zip <<'PY'
+          import gzip, zipfile
+          import sys, re, struct, zlib
+
+          def read(d):
+              ver = re.search(rb'Linux version 6\.[^\n]*', d).group(0).decode()
+              i = d.find(b'IKCFG_ST')
+              cfg = zlib.decompressobj(31).decompress(d[i + 8:]).decode() if i >= 0 else None
+              words = memoryview(d[:len(d) & ~3]).cast('i')
+              targets = {m.start() + 1 for m in re.finditer(rb'\x00module_layout\x00', d)}
+
+              def name(entry):
+                  if entry < 0 or entry + 12 > len(d):
+                      return None
+                  off = entry + 4 + struct.unpack_from('<i', d, entry + 4)[0]
+                  if not 0 < off < len(d):
+                      return None
+                  end = d.find(b'\x00', off, off + 128)
+                  s = d[off:end]
+                  return s.decode() if end > off and re.fullmatch(rb'[A-Za-z_][A-Za-z0-9_.]*', s) else None
+
+              for i, v in enumerate(words):
+                  if i * 4 + v in targets and name(i * 4 - 4) == 'module_layout':
+                      start = end = i * 4 - 4
+                      while name(start - 12): start -= 12
+                      while name(end): end += 12
+                      n = (end - start) // 12
+                      if n < 1000:
+                          continue
+                      crcs = struct.unpack_from('<%dI' % n, d, end)
+                      return ver, cfg, {name(start + 12 * k): crcs[k] for k in range(n)}
+              raise SystemExit('export table not found')
+
+          d = gzip.decompress(zipfile.ZipFile(sys.argv[1]).read('Image.gz'))
+          ver, cfg, crc = read(d)
+          assert cfg and len(crc) > 10000, len(crc)
+          open('out/.config', 'w').write(cfg)
+          with open('../Module.symvers', 'w') as f:
+              for name, value in crc.items():
+                  f.write(f'0x{value:08x}\t{name}\tvmlinux\tEXPORT_SYMBOL\t\n')
+          print(ver)
+          print(len(crc), 'symbols, module_layout', hex(crc['module_layout']))
           PY
+          M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM=-18 LOCALVERSION=)
+          "${M[@]}" olddefconfig
+          grep -x CONFIG_DEBUG_INFO_BTF_MODULES=y out/.config
+          "${M[@]}" modules_prepare
+          cp ../Module.symvers out/
 
       - name: Build module
         run: |
@@ -196,8 +229,8 @@ jobs:
           cat > ksu/module.prop <<'EOF'
           id=a05_gpuoc
           name=A05 GPU OC
-          version=v1.0
-          versionCode=1
+          version=v1.1
+          versionCode=2
           author=7th8yuu
           description=Ép xung GPU Galaxy A05 lên 1050 MHz. Bấm Action để bật/tắt.
           EOF
