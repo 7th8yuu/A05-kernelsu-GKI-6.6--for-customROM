@@ -1,0 +1,273 @@
+name: build-a05m-gpuoc
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build-gpuoc.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
+  KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 llvm-18 bc bison flex libssl-dev libelf-dev zlib1g-dev dwarves
+
+      - name: Fetch kernel source
+        run: |
+          git init -q k
+          git -C k fetch -q --depth 1 "$KSRC_REPO" "$KSRC_COMMIT"
+          git -C k checkout -q FETCH_HEAD
+
+      - name: Write module source
+        run: |
+          mkdir oc
+          echo 'obj-m := a05_gpuoc.o' > oc/Makefile
+          cat > oc/a05_gpuoc.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * Runtime GPU overclock for Galaxy A05 (mtk_gpufreq_mt6768).
+           * Changes the top clock step in memory only. rmmod or reboot restores stock.
+           */
+          #include <linux/kprobes.h>
+          #include <linux/module.h>
+
+          /* Must match gpufreq_v2_legacy.h in the device modules source */
+          enum gpufreq_target { TARGET_DEFAULT = 0, TARGET_GPU = 1, TARGET_STACK, TARGET_INVALID };
+          struct gpufreq_opp_info {
+          	unsigned int freq;	/* KHz */
+          	unsigned int volt;	/* mV x 100 */
+          	unsigned int vsram;	/* mV x 100 */
+          	int posdiv;
+          	unsigned int margin;
+          	unsigned int power;
+          };
+
+          typedef const struct gpufreq_opp_info *(*get_table_t)(enum gpufreq_target target);
+          typedef unsigned int (*update_volt_t)(unsigned int pmic_volt[], unsigned int array_size);
+
+          static unsigned int freq = 1050000;
+          module_param(freq, uint, 0400);
+          MODULE_PARM_DESC(freq, "top GPU clock in KHz (1000000-1100000)");
+
+          static unsigned int volt = 90000;
+          module_param(volt, uint, 0400);
+          MODULE_PARM_DESC(volt, "minimum voltage for that clock, mV x 100 (87500-95000)");
+
+          static struct gpufreq_opp_info *table;
+          static struct gpufreq_opp_info stock;
+          static update_volt_t update_volt;
+          static struct kprobe hook;
+
+          static unsigned int vsram_for(unsigned int v)
+          {
+          	return v > 75000 ? v + 10000 : 85000;
+          }
+
+          /* Chip calibration rewrites voltages with this function. Keep our minimum on top. */
+          static int keep_volt(struct kprobe *p, struct pt_regs *regs)
+          {
+          	unsigned int *pmic_volt = (unsigned int *)regs->regs[0];
+          	unsigned int size = (unsigned int)regs->regs[1];
+
+          	if (size) {
+          		stock.volt = pmic_volt[0];
+          		stock.vsram = vsram_for(stock.volt);
+          		if (pmic_volt[0] < volt)
+          			pmic_volt[0] = volt;
+          	}
+          	return 0;
+          }
+
+          static void *find(const char *name)
+          {
+          	struct kprobe kp = { .symbol_name = name };
+          	void *addr;
+
+          	if (register_kprobe(&kp))
+          		return NULL;
+          	addr = (void *)kp.addr;
+          	unregister_kprobe(&kp);
+          	return addr;
+          }
+
+          static int __init oc_init(void)
+          {
+          	unsigned int unused[1] = { 0 };
+          	get_table_t get_table;
+          	int ret;
+
+          	if (freq < 1000000 || freq > 1100000 || volt < 87500 || volt > 95000 || volt % 625)
+          		return -EINVAL;
+
+          	get_table = (get_table_t)find("gpufreq_get_signed_table");
+          	update_volt = (update_volt_t)find("mt_gpufreq_update_volt");
+          	if (!get_table || !update_volt)
+          		return -ENOENT;
+
+          	/* Refuse to write unless the table looks exactly as expected */
+          	table = (struct gpufreq_opp_info *)get_table(TARGET_GPU);
+          	if (!table || table[0].freq != 1000000 || table[1].freq != 975000 ||
+          	    table[0].volt < 61250 || table[0].volt > 95000)
+          		return -ENODEV;
+          	stock = table[0];
+
+          	hook.symbol_name = "mt_gpufreq_update_volt";
+          	hook.pre_handler = keep_volt;
+          	ret = register_kprobe(&hook);
+          	if (ret)
+          		return ret;
+
+          	table[0].freq = freq;
+          	table[0].volt = max(volt, stock.volt);
+          	table[0].vsram = vsram_for(table[0].volt);
+          	update_volt(unused, 0);	/* size 0: only rebuilds the live table */
+
+          	pr_info("a05_gpuoc: top step %u KHz at %u (stock volt %u)\n",
+          		table[0].freq, table[0].volt, stock.volt);
+          	return 0;
+          }
+
+          static void __exit oc_exit(void)
+          {
+          	unsigned int unused[1] = { 0 };
+
+          	unregister_kprobe(&hook);
+          	table[0] = stock;
+          	update_volt(unused, 0);
+          	pr_info("a05_gpuoc: stock restored\n");
+          }
+
+          module_init(oc_init);
+          module_exit(oc_exit);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("Galaxy A05 runtime GPU overclock");
+          EOF
+
+      - name: Prepare kernel headers
+        run: |
+          cd k
+          M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM=-18 LOCALVERSION=)
+          "${M[@]}" gki_defconfig
+          scripts/config --file out/.config -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO
+          "${M[@]}" olddefconfig
+          "${M[@]}" modules_prepare
+          # Symbol checksums the phone's kernel expects, taken from the GKI ABI file
+          python3 - <<'PY'
+          import re
+          s = open('android/abi_gki_aarch64.stg').read()
+          n = 0
+          with open('out/Module.symvers', 'w') as f:
+              for block in re.findall(r'\nelf_symbol \{(.*?)\n\}', s, re.S):
+                  name = re.search(r'name: "([^"]+)"', block)
+                  crc = re.search(r'crc: (0x[0-9a-f]+)', block)
+                  if name and crc:
+                      f.write(f'{crc[1]}\t{name[1]}\tvmlinux\tEXPORT_SYMBOL\t\n')
+                      n += 1
+          assert n > 5000, n
+          print(n, 'symbols')
+          PY
+
+      - name: Build module
+        run: |
+          make -C k O=out ARCH=arm64 LLVM=-18 LOCALVERSION= M="$GITHUB_WORKSPACE/oc" modules
+          llvm-readelf-18 -S oc/a05_gpuoc.ko | grep __versions
+          llvm-strip-18 --strip-debug oc/a05_gpuoc.ko
+
+      - name: Package KernelSU module
+        run: |
+          mkdir ksu
+          cp oc/a05_gpuoc.ko ksu/
+
+          cat > ksu/module.prop <<'EOF'
+          id=a05_gpuoc
+          name=A05 GPU OC
+          version=v1.0
+          versionCode=1
+          author=7th8yuu
+          description=Ép xung GPU Galaxy A05 lên 1050 MHz. Bấm Action để bật/tắt.
+          EOF
+
+          cat > ksu/config.sh <<'EOF'
+          FREQ=1050000   # KHz, tối đa 1100000
+          VOLT=90000     # 90000 = 0.90 V, tối đa 95000
+          EOF
+
+          cat > ksu/customize.sh <<'EOF'
+          if [ ! -d /sys/module/a05_gpuoc ]; then
+            head -n 1 /proc/gpufreqv2/gpu_working_opp_table | grep -q 'freq: 1000000,' ||
+              abort "! Bảng xung GPU không khớp, không cài"
+          fi
+          ui_print "- Khởi động lại, rồi bấm Action để bật ép xung"
+          EOF
+
+          cat > ksu/action.sh <<'EOF'
+          MODDIR=${0%/*}
+          . "$MODDIR/config.sh"
+
+          if [ -d /sys/module/a05_gpuoc ]; then
+            if rmmod a05_gpuoc; then
+              rm -f "$MODDIR/on"
+              echo "Đã TẮT ép xung"
+            else
+              echo "Không gỡ được module, khởi động lại máy"
+            fi
+          elif insmod "$MODDIR/a05_gpuoc.ko" freq=$FREQ volt=$VOLT; then
+            touch "$MODDIR/on"
+            rm -f "$MODDIR/loading"
+            echo "Đã BẬT ép xung"
+          else
+            echo "Lỗi nạp module:"
+            dmesg | tail -n 15
+          fi
+          head -n 1 /proc/gpufreqv2/gpu_working_opp_table
+          EOF
+
+          cat > ksu/service.sh <<'EOF'
+          MODDIR=${0%/*}
+          . "$MODDIR/config.sh"
+          [ -f "$MODDIR/on" ] || exit 0
+
+          # Còn cờ "loading" nghĩa là lần trước máy treo ngay sau khi bật: tự tắt
+          if [ -f "$MODDIR/loading" ]; then
+            rm -f "$MODDIR/on" "$MODDIR/loading"
+            echo "$(date): lần trước bị treo, đã tự tắt ép xung" >> "$MODDIR/log.txt"
+            exit 0
+          fi
+
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          sleep 30
+          [ -d /sys/module/a05_gpuoc ] && exit 0
+
+          touch "$MODDIR/loading"
+          sync
+          if insmod "$MODDIR/a05_gpuoc.ko" freq=$FREQ volt=$VOLT; then
+            sleep 180
+          else
+            echo "$(date): insmod lỗi" >> "$MODDIR/log.txt"
+            dmesg | tail -n 15 >> "$MODDIR/log.txt"
+          fi
+          rm -f "$MODDIR/loading"
+          EOF
+
+          echo 'rmmod a05_gpuoc 2>/dev/null' > ksu/uninstall.sh
+
+      # The downloaded artifact zip is the KernelSU module itself
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a05_gpuoc-ksu
+          path: ksu/
