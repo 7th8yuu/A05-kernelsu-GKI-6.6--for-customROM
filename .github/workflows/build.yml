@@ -15,6 +15,7 @@ defaults:
 
 env:
   KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
+  AK3_COMMIT: 6f88dff82b786e879b255a8e1523547c4f62d031
   KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
   KSU_TAG: v3.3.2
 
@@ -57,7 +58,10 @@ jobs:
       - name: Pack AnyKernel3 zip
         run: |
           exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          git clone -q --depth 1 https://github.com/osm0sis/AnyKernel3 ak
+          git init -q ak
+          git -C ak fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 "$AK3_COMMIT"
+          git -C ak checkout -q FETCH_HEAD
+          grep -qF '[ "$block" ] && BLOCK' ak/tools/ak3-core.sh
           rm -rf ak/.git ak/.github ak/README.md ak/modules ak/patch ak/ramdisk
           cat > ak/anykernel.sh <<'EOF'
           ### AnyKernel3 Ramdisk Mod Script
