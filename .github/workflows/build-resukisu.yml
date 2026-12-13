@@ -1,4 +1,4 @@
-name: build-a05m-resukisu
+name: build-a05m-resukisu-susfs
 
 on:
   workflow_dispatch:
@@ -15,6 +15,8 @@ defaults:
 
 env:
   KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
+  AK3_COMMIT: 6f88dff82b786e879b255a8e1523547c4f62d031
+  SUSFS_COMMIT: 1e6b688c58fd466bc57c6f7982aadaf34def2b03
   KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
   KSU_TAG: v4.2.0-rc3
 
@@ -42,22 +44,51 @@ jobs:
           curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s "$KSU_TAG"
           test "$(git -C KernelSU rev-parse HEAD)" = "$(git -C KernelSU rev-parse "$KSU_TAG^{commit}")"
 
+      - name: Add SUSFS
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          git init -q susfs
+          git -C susfs fetch -q --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_COMMIT" || git -C susfs fetch -q --depth 1 https://github.com/Zhanfg/susfs4ksu "$SUSFS_COMMIT"
+          git -C susfs checkout -q FETCH_HEAD
+          cd k
+          P=../susfs/kernel_patches
+          cp $P/fs/susfs.c fs/
+          cp $P/include/linux/susfs*.h include/linux/
+          patch -p1 --no-backup-if-mismatch -i $P/50_add_susfs_in_gki-android15-6.6.patch || true
+          # Samsung code in fs/namespace.c rejects one hunk; add it by hand
+          test "$(find . -name '*.rej')" = "./fs/namespace.c.rej"
+          python3 - <<'PY'
+          p = 'fs/namespace.c'
+          s = open(p).read()
+          a = '#include <linux/mnt_idmapping.h>\n'
+          b = '/* Maximum number of mounts in a mount namespace */\n'
+          assert a in s and b in s and 'CL_COPY_MNT_NS BIT' not in s
+          s = s.replace(a, a + '#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n', 1)
+          s = s.replace(b, '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nextern bool susfs_is_current_ksu_domain(void);\nextern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n#define CL_COPY_MNT_NS BIT(25)\n#endif\n\n' + b, 1)
+          open(p, 'w').write(s)
+          PY
+          rm fs/namespace.c.rej
+
       - name: Build Image
         run: |
           exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
           cd k
           M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM=-18 LOCALVERSION=)
           "${M[@]}" gki_defconfig
-          scripts/config --file out/.config -e KSU -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-resukisu-4k"
+          scripts/config --file out/.config -e KSU -e KSU_SUSFS -d KSU_TRACEPOINT_HOOK -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-resukisu-susfs-4k"
           "${M[@]}" olddefconfig
           grep -x 'CONFIG_KSU=y' out/.config
+          grep -x 'CONFIG_KSU_SUSFS=y' out/.config
           "${M[@]}" Image
           grep -a -o -m1 'Linux version 6\.6\.163[^ ]*' out/arch/arm64/boot/Image
 
       - name: Pack AnyKernel3 zip
         run: |
           exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
-          git clone -q --depth 1 https://github.com/osm0sis/AnyKernel3 ak
+          git init -q ak
+          git -C ak fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 "$AK3_COMMIT"
+          git -C ak checkout -q FETCH_HEAD
+          grep -qF '[ "$block" ] && BLOCK' ak/tools/ak3-core.sh
           rm -rf ak/.git ak/.github ak/README.md ak/modules ak/patch ak/ramdisk
           cat > ak/anykernel.sh <<'EOF'
           ### AnyKernel3 Ramdisk Mod Script
@@ -66,7 +97,7 @@ jobs:
           ### AnyKernel setup
           # global properties
           properties() { '
-          kernel.string=Evanescia 6.6.163 + ReSukiSU v4.2.0-rc3 for Galaxy A05
+          kernel.string=Evanescia 6.6.163 + ReSukiSU v4.2.0-rc3 + SUSFS 2.3.0 for Galaxy A05
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -117,13 +148,13 @@ jobs:
           EOF
           gzip -9nc k/out/arch/arm64/boot/Image > ak/Image.gz
           cd ak
-          zip -qr9 ../A05-ReSukiSU-4.2.0-rc3-6.6.163.zip .
+          zip -qr9 ../A05-ReSukiSU-SUSFS-6.6.163.zip .
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "resukisu-${{ github.run_number }}" A05-ReSukiSU-4.2.0-rc3-6.6.163.zip --title "6.6.163 + ReSukiSU 4.2.0-rc3 (no SUSFS)" --notes "Kernel source commit 61a87b69af36"
+          gh release create "susfs-${{ github.run_number }}" A05-ReSukiSU-SUSFS-6.6.163.zip --title "6.6.163 + ReSukiSU 4.2.0-rc3 + SUSFS 2.3.0" --notes "Kernel source commit 61a87b69af36"
 
       - name: Save error log
         if: failure()
