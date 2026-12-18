@@ -1,0 +1,319 @@
+name: build-a05m-finasu-susfs-nosusmount
+
+# Same pipeline as build-resukisu-nosusmount.yml, with ReSukiSU/BakaSU replaced by FinaSU
+# (built-in, CONFIG_KSU=y) and CONFIG_KSU_SUSFS_SUS_MOUNT switched off.
+# Needs stock.config at the repo root, exactly like the original workflows.
+
+on:
+  workflow_dispatch:
+    inputs:
+      finasu_ref:
+        description: FinaSU tag, branch or commit to build in
+        default: dev
+      hook:
+        description: Syscall hook backend (inline needs the SUSFS patch hook sites)
+        type: choice
+        options:
+          - inline
+          - tracepoint
+        default: inline
+      manager_release:
+        description: FinaSU release (tag or latest) whose manager APK signature is baked into the kernel
+        default: latest
+      ksu_expected_size:
+        description: Optional override, manager cert size as hex (for example 0x033b)
+        default: ""
+      ksu_expected_hash:
+        description: Optional override, manager cert SHA-256 (64 hex chars)
+        default: ""
+  push:
+    paths:
+      - .github/workflows/build-finasu-nosusmount.yml
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
+  AK3_COMMIT: 6f88dff82b786e879b255a8e1523547c4f62d031
+  SUSFS_COMMIT: 1e6b688c58fd466bc57c6f7982aadaf34def2b03
+  KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
+  FINASU_REF: ${{ inputs.finasu_ref || 'dev' }}
+  HOOK: ${{ inputs.hook || 'inline' }}
+  MANAGER_RELEASE: ${{ inputs.manager_release || 'latest' }}
+  IN_KSU_SIZE: ${{ inputs.ksu_expected_size }}
+  IN_KSU_HASH: ${{ inputs.ksu_expected_hash }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk and install tools
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zlib1g-dev dwarves cpio zip
+
+      - name: Check inputs
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          [[ "$FINASU_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad finasu_ref"; exit 1; }
+          [[ "$HOOK" = inline || "$HOOK" = tracepoint ]] || { echo "::error::hook must be inline or tracepoint"; exit 1; }
+          test -f stock.config || { echo "::error::stock.config not found in the repo root"; exit 1; }
+
+      - name: Fetch ROM kernel source and FinaSU
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          git init -q k
+          cd k
+          git fetch -q --depth 1 "$KSRC_REPO" "$KSRC_COMMIT"
+          git checkout -q FETCH_HEAD
+          # FinaSU's own setup.sh: clones FinaSU into k/FinaSU, symlinks kernel/ to drivers/kernelsu
+          curl -fLSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/${FINASU_REF}/kernel/setup.sh" | sh -s "$FINASU_REF"
+          FINASU_SHA="$(git -C FinaSU rev-parse HEAD)"
+          echo "FINASU_SHA=$FINASU_SHA" >> "$GITHUB_ENV"
+          echo "FinaSU $FINASU_REF = $FINASU_SHA"
+          K=FinaSU/kernel/Kconfig
+          grep -q '^config KSU_SUSFS$' "$K" || { echo "::error::$FINASU_REF has no KSU_SUSFS option, try finasu_ref=dev"; exit 1; }
+          if [ "$HOOK" = inline ]; then
+            grep -q '^config KSU_HOOK_SUSFS_INLINE$' "$K" || { echo "::error::$FINASU_REF has no SUSFS Inline backend, try finasu_ref=dev or hook=tracepoint"; exit 1; }
+          fi
+          grep -n 'config KSU_SUSFS_SUS_MOUNT' "$K" || echo "note: this FinaSU ref has no KSU_SUSFS_SUS_MOUNT option at all"
+
+      - name: Add SUSFS
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          git init -q susfs
+          git -C susfs fetch -q --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_COMMIT" || git -C susfs fetch -q --depth 1 https://github.com/Zhanfg/susfs4ksu "$SUSFS_COMMIT"
+          git -C susfs checkout -q FETCH_HEAD
+          cd k
+          P=../susfs/kernel_patches
+          cp $P/fs/susfs.c fs/
+          cp $P/include/linux/susfs*.h include/linux/
+          # Only the kernel-side patch (50_*). The driver-side 10_* patch must NOT be applied to FinaSU,
+          # FinaSU already carries those hunks (docs/builtin-integration.md).
+          patch -p1 --no-backup-if-mismatch -i $P/50_add_susfs_in_gki-android15-6.6.patch || true
+          # Samsung code in fs/namespace.c rejects one hunk; add it by hand
+          test "$(find . -name '*.rej')" = "./fs/namespace.c.rej"
+          python3 - <<'PY'
+          p = 'fs/namespace.c'
+          s = open(p).read()
+          a = '#include <linux/mnt_idmapping.h>\n'
+          b = '/* Maximum number of mounts in a mount namespace */\n'
+          assert a in s and b in s and 'CL_COPY_MNT_NS BIT' not in s
+          s = s.replace(a, a + '#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n', 1)
+          s = s.replace(b, '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nextern bool susfs_is_current_ksu_domain(void);\nextern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n#define CL_COPY_MNT_NS BIT(25)\n#endif\n\n' + b, 1)
+          open(p, 'w').write(s)
+          PY
+          rm fs/namespace.c.rej
+
+      - name: Resolve manager signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          python3 - <<'PY'
+          import hashlib, json, os, re, struct, sys, urllib.request
+
+          def u32(b, o):
+              return struct.unpack_from('<I', b, o)[0]
+
+          def lp(b, o):
+              n = u32(b, o)
+              return b[o + 4:o + 4 + n], o + 4 + n
+
+          def first_cert(apk):
+              eocd = apk.rfind(b'PK\x05\x06')
+              if eocd < 0:
+                  sys.exit('not a zip/APK')
+              cd = u32(apk, eocd + 16)
+              if apk[cd - 16:cd] != b'APK Sig Block 42':
+                  sys.exit('APK has no v2/v3 signing block')
+              size = struct.unpack_from('<Q', apk, cd - 24)[0]
+              pos, end = cd - size, cd - 24
+              pairs = {}
+              while pos < end:
+                  n = struct.unpack_from('<Q', apk, pos)[0]
+                  pairs[u32(apk, pos + 8)] = apk[pos + 12:pos + 8 + n]
+                  pos += 8 + n
+              for pid in (0x7109871a, 0xf05368c0):  # v2 first, then v3
+                  if pid in pairs:
+                      signers, _ = lp(pairs[pid], 0)
+                      signer, _ = lp(signers, 0)
+                      signed, _ = lp(signer, 0)
+                      _, o = lp(signed, 0)           # skip digests
+                      certs, _ = lp(signed, o)
+                      cert, _ = lp(certs, 0)
+                      return cert
+              sys.exit('no v2/v3 signature scheme block')
+
+          size_in = os.environ.get('IN_KSU_SIZE', '').strip().lower()
+          hash_in = os.environ.get('IN_KSU_HASH', '').strip().lower()
+          if size_in or hash_in:
+              if not (re.fullmatch(r'0x[0-9a-f]+', size_in) and re.fullmatch(r'[0-9a-f]{64}', hash_in)):
+                  sys.exit('ksu_expected_size must look like 0x033b and ksu_expected_hash must be 64 hex chars')
+              size, digest = size_in, hash_in
+              print('using manager signature from the workflow inputs')
+          else:
+              tag = os.environ.get('MANAGER_RELEASE', '').strip() or 'latest'
+              if not re.fullmatch(r'[A-Za-z0-9._-]+', tag):
+                  sys.exit('bad manager_release')
+              api = 'https://api.github.com/repos/LyraVoid/FinaSU/releases/' + ('latest' if tag == 'latest' else 'tags/' + tag)
+              hdr = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'}
+              rel = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=hdr)))
+              apks = [a for a in rel['assets'] if a['name'].lower().endswith('.apk') and 'debug' not in a['name'].lower()]
+              if not apks:
+                  sys.exit('no release APK in FinaSU release ' + rel['tag_name'] + ', pass ksu_expected_size and ksu_expected_hash instead')
+              print('FinaSU release', rel['tag_name'], 'APK assets:', [a['name'] for a in apks])
+              print('using', apks[0]['name'])
+              cert = first_cert(urllib.request.urlopen(apks[0]['browser_download_url']).read())
+              size, digest = '0x%04x' % len(cert), hashlib.sha256(cert).hexdigest()
+          print('KSU_EXPECTED_SIZE =', size)
+          print('KSU_EXPECTED_HASH =', digest)
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('KSU_EXPECTED_SIZE=%s\nKSU_EXPECTED_HASH=%s\n' % (size, digest))
+          PY
+
+      - name: Get the same clang as the stock kernel
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          U=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs
+          curl -fsSL --retry 5 --retry-delay 15 -o clang.tar.gz "$U/heads/android15-release/clang-r510928.tar.gz" || curl -fsSL --retry 5 --retry-delay 15 -o clang.tar.gz "$U/tags/android-14.0.0_r50/clang-r510928.tar.gz"
+          mkdir clang
+          tar -xzf clang.tar.gz -C clang
+          rm clang.tar.gz
+          clang/bin/clang --version | grep -F 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5
+
+      - name: Build Image
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          cd k
+          M=(make -j"$(nproc)" O=out ARCH=arm64 LLVM="$GITHUB_WORKSPACE/clang/bin/" LOCALVERSION= KSU_REQUIRE_PREINIT=1 KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH")
+          mkdir -p out
+          cp ../stock.config out/.config
+          if [ "$HOOK" = inline ]; then
+            HOOKCFG=(-e KSU_HOOK_SUSFS_INLINE)
+          else
+            HOOKCFG=(-e KSU_HOOK_TRACEPOINT -d KSU_HOOK_SUSFS_INLINE)
+          fi
+          # -d KSU_SUSFS_SUS_MOUNT is the whole point of this build (conflicts with hybrid mount).
+          # -d KSU_SUSFS_PRIORITY_UID_FILTER: only SUSFS v2.4.0+ needs it, the pinned patch set is 2.3.0.
+          scripts/config --file out/.config -e KSU -e KPROBES -e KALLSYMS_ALL -e EXT4_FS -e HEADERS_INSTALL -e KSU_SUSFS "${HOOKCFG[@]}" -d KSU_SUSFS_SUS_MOUNT -d KSU_SUSFS_PRIORITY_UID_FILTER -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g61a87b69af36-4k" --set-str MODULE_SIG_KEY certs/signing_key.pem
+          "${M[@]}" olddefconfig
+          grep -E '^(# )?CONFIG_KSU' out/.config
+          grep -x 'CONFIG_KSU=y' out/.config
+          grep -x 'CONFIG_KSU_SUSFS=y' out/.config
+          grep -x 'CONFIG_HEADERS_INSTALL=y' out/.config
+          grep -x 'CONFIG_KPROBES=y' out/.config
+          grep -x 'CONFIG_KALLSYMS_ALL=y' out/.config
+          grep -x 'CONFIG_EXT4_FS=y' out/.config
+          grep -x 'CONFIG_ARCH_MEDIATEK=y' out/.config
+          grep -x '# CONFIG_ARM64_HW_AFDBM is not set' out/.config
+          grep -x '# CONFIG_ARM64_E0PD is not set' out/.config
+          grep -x '# CONFIG_RODATA_FULL_DEFAULT_ENABLED is not set' out/.config
+          if grep -q '^CONFIG_KSU_SUSFS_SUS_MOUNT=y' out/.config; then echo "::error::SUS_MOUNT is still enabled"; exit 1; fi
+          if [ "$HOOK" = inline ]; then
+            grep -x 'CONFIG_KSU_HOOK_SUSFS_INLINE=y' out/.config
+            if grep -q '^CONFIG_KSU_HOOK_TRACEPOINT=y' out/.config; then echo "::error::both hook backends enabled"; exit 1; fi
+          else
+            grep -x 'CONFIG_KSU_HOOK_TRACEPOINT=y' out/.config
+            if grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y' out/.config; then echo "::error::both hook backends enabled"; exit 1; fi
+          fi
+          "${M[@]}" Image
+          grep -a -o -m1 'Linux version 6\.6\.163[^ ]*' out/arch/arm64/boot/Image
+          grep -a -q "$KSU_EXPECTED_HASH" out/arch/arm64/boot/Image || echo "::warning::manager hash not found in the Image, the manager may not be recognized"
+
+      - name: Pack AnyKernel3 zip
+        run: |
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          git init -q ak
+          git -C ak fetch -q --depth 1 https://github.com/osm0sis/AnyKernel3 "$AK3_COMMIT"
+          git -C ak checkout -q FETCH_HEAD
+          grep -qF '[ "$block" ] && BLOCK' ak/tools/ak3-core.sh
+          rm -rf ak/.git ak/.github ak/README.md ak/modules ak/patch ak/ramdisk
+          cat > ak/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          # global properties
+          properties() { '
+          kernel.string=Evanescia 6.6.163 + FinaSU + SUSFS 2.3.0 (no SUS_MOUNT) for Galaxy A05
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a05m
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+
+          ### AnyKernel install
+          ## boot shell variables
+          block=boot
+          is_slot_device=auto
+          ramdisk_compression=auto
+          patch_vbmeta_flag=auto
+          no_magisk_check=1
+
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh
+
+          kernel_version=$(cat /proc/version | awk -F '-' '{print $1}' | awk '{print $3}')
+          case $kernel_version in
+              5.1*) ksu_supported=true ;;
+              6.1*) ksu_supported=true ;;
+              6.6*) ksu_supported=true ;;
+              *) ksu_supported=false ;;
+          esac
+
+          ui_print " " "  -> ksu_supported: $ksu_supported"
+          $ksu_supported || abort "  -> Non-GKI device, abort."
+
+          # boot install
+          split_boot
+          if [ -f "split_img/ramdisk.cpio" ]; then
+              unpack_ramdisk
+              write_boot
+          else
+              flash_boot
+          fi
+          ## end boot install
+          EOF
+          gzip -9nc k/out/arch/arm64/boot/Image > ak/Image.gz
+          cd ak
+          zip -qr9 ../A05-FinaSU-SUSFS-noSUSMOUNT-6.6.163.zip .
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "finasu-nosusmount-${{ github.run_number }}" A05-FinaSU-SUSFS-noSUSMOUNT-6.6.163.zip --title "[stock config] 6.6.163 + FinaSU $FINASU_REF + SUSFS 2.3.0 (no SUS_MOUNT, $HOOK hook)" --notes "Kernel source commit 61a87b69af36
+          FinaSU ref $FINASU_REF, commit ${FINASU_SHA:0:12}
+          Manager signature: size $KSU_EXPECTED_SIZE, sha256 $KSU_EXPECTED_HASH"
+
+      - name: Save error log
+        if: failure()
+        run: |
+          { grep -nE 'error:|\*\*\*|fatal:' build.log | head -40 || true; echo ----; tail -n 60 build.log; } > last-error-finasu.txt
+          git config user.name ci
+          git config user.email ci@users.noreply.github.com
+          git add last-error-finasu.txt
+          git commit -qm "finasu build error log"
+          git pull -q --rebase
+          git push -q
