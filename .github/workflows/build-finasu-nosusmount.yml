@@ -40,7 +40,7 @@ defaults:
 env:
   KSRC_REPO: https://github.com/rsuntk/android_kernel_samsung_a05m-6.6.git
   AK3_COMMIT: 6f88dff82b786e879b255a8e1523547c4f62d031
-  SUSFS_COMMIT: 1e6b688c58fd466bc57c6f7982aadaf34def2b03
+  SUSFS_COMMIT: d04eb3aea3afe4e56863b5e6d4cdc25eca935e3e
   KSRC_COMMIT: 61a87b69af3657ffca7866903a6e8965440d3423
   FINASU_REF: ${{ inputs.finasu_ref || 'dev' }}
   HOOK: ${{ inputs.hook || 'inline' }}
@@ -205,8 +205,7 @@ jobs:
             HOOKCFG=(-e KSU_HOOK_TRACEPOINT -d KSU_HOOK_SUSFS_INLINE)
           fi
           # -d KSU_SUSFS_SUS_MOUNT is the whole point of this build (conflicts with hybrid mount).
-          # -d KSU_SUSFS_PRIORITY_UID_FILTER: only SUSFS v2.4.0+ needs it, the pinned patch set is 2.3.0.
-          scripts/config --file out/.config -e KSU -e KPROBES -e KALLSYMS_ALL -e EXT4_FS -e HEADERS_INSTALL -e KSU_SUSFS "${HOOKCFG[@]}" -d KSU_SUSFS_SUS_MOUNT -d KSU_SUSFS_PRIORITY_UID_FILTER -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g61a87b69af36-4k" --set-str MODULE_SIG_KEY certs/signing_key.pem
+          scripts/config --file out/.config -e KSU -e KPROBES -e KALLSYMS_ALL -e EXT4_FS -e HEADERS_INSTALL -e KSU_SUSFS "${HOOKCFG[@]}" -d KSU_SUSFS_SUS_MOUNT -d MODULE_SIG_PROTECT -d WERROR -d LOCALVERSION_AUTO --set-str LOCALVERSION "-android15-8-g61a87b69af36-4k" --set-str MODULE_SIG_KEY certs/signing_key.pem
           "${M[@]}" olddefconfig
           grep -E '^(# )?CONFIG_KSU' out/.config
           grep -x 'CONFIG_KSU=y' out/.config
@@ -246,7 +245,7 @@ jobs:
           ### AnyKernel setup
           # global properties
           properties() { '
-          kernel.string=Evanescia 6.6.163 + FinaSU + SUSFS 2.3.0 (no SUS_MOUNT) for Galaxy A05
+          kernel.string=Evanescia 6.6.163 + FinaSU + SUSFS 2.4.0 (no SUS_MOUNT) for Galaxy A05
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -282,8 +281,29 @@ jobs:
               *) ksu_supported=false ;;
           esac
 
-          ui_print " " "  -> ksu_supported: $ksu_supported"
-          $ksu_supported || abort "  -> Non-GKI device, abort."
+          $ksu_supported || abort "  [!] Not a GKI kernel, aborting."
+          ui_print " "
+          ui_print "        .           ."
+          ui_print "         '.       .'"
+          ui_print "       .-'''''''''''-."
+          ui_print "      |   o       o   |"
+          ui_print "      '---------------'"
+          ui_print "     .-----------------."
+          ui_print " .--.|                 |.--."
+          ui_print " |  ||                 ||  |"
+          ui_print " |  ||                 ||  |"
+          ui_print " '--'|                 |'--'"
+          ui_print "     '-----------------'"
+          ui_print "        |  |     |  |"
+          ui_print "        '--'     '--'"
+          ui_print " "
+          ui_print "   A05  -  FinaSU + SUSFS 2.4.0"
+          ui_print "   Kernel 6.6.163 GKI  |  no SUS_MOUNT"
+          ui_print " "
+          ui_print "   build by claude and yuu"
+          ui_print " "
+          ui_print "  [+] GKI kernel $kernel_version detected"
+          ui_print " "
 
           # boot install
           split_boot
@@ -303,7 +323,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "finasu-nosusmount-${{ github.run_number }}" A05-FinaSU-SUSFS-noSUSMOUNT-6.6.163.zip --title "[stock config] 6.6.163 + FinaSU $FINASU_REF + SUSFS 2.3.0 (no SUS_MOUNT, $HOOK hook)" --notes "Kernel source commit 61a87b69af36
+          gh release create "finasu-nosusmount-${{ github.run_number }}" A05-FinaSU-SUSFS-noSUSMOUNT-6.6.163.zip --title "[stock config] 6.6.163 + FinaSU $FINASU_REF + SUSFS 2.4.0 (no SUS_MOUNT, $HOOK hook)" --notes "Kernel source commit 61a87b69af36
           FinaSU ref $FINASU_REF, commit ${FINASU_SHA:0:12}
           Manager signature: size $KSU_EXPECTED_SIZE, sha256 $KSU_EXPECTED_HASH"
 
