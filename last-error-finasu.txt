@@ -1,0 +1,68 @@
+5215:../drivers/kernelsu/Kbuild:157: *** SUSFS Inline hook-site check failed.  Stop.
+5216:make[4]: *** [../scripts/Makefile.build:480: drivers/kernelsu] Error 2
+5218:make[4]: *** Waiting for unfinished jobs....
+5229:make[3]: *** [../scripts/Makefile.build:480: drivers] Error 2
+5230:make[2]: *** [/home/runner/work/A05-kernelsu-GKI-6.6--for-customROM/A05-kernelsu-GKI-6.6--for-customROM/k/Makefile:1998: .] Error 2
+5231:make[1]: *** [/home/runner/work/A05-kernelsu-GKI-6.6--for-customROM/A05-kernelsu-GKI-6.6--for-customROM/k/Makefile:252: __sub-make] Error 2
+5233:make: *** [Makefile:252: __sub-make] Error 2
+----
+  CC      drivers/iio/industrialio-event.o
+  CC      drivers/powercap/dtpm_devfreq.o
+  CC      drivers/virt/gunyah/gunyah_ioeventfd.o
+  CC      drivers/powercap/powercap_sys.o
+  CC      drivers/hid/hid-sony.o
+  AR      drivers/virt/gunyah/built-in.a
+  AR      drivers/virt/built-in.a
+  CC      drivers/iio/inkern.o
+  CC      drivers/perf/arm_pmu.o
+  CC      drivers/powercap/idle_inject.o
+  CC      drivers/perf/arm_pmu_platform.o
+  CC      drivers/hid/hid-steam.o
+  CC      drivers/iio/industrialio-buffer.o
+  CC      drivers/perf/arm_pmuv3.o
+  AR      drivers/powercap/built-in.a
+  CC      drivers/ras/ras.o
+  CC      drivers/hid/hid-uclogic-core.o
+  CC      drivers/iio/industrialio-trigger.o
+  AR      drivers/perf/built-in.a
+  AR      drivers/hwtracing/intel_th/built-in.a
+  CC      drivers/android/binderfs.o
+  CC [M]  drivers/hid/hid-uclogic-rdesc.o
+  CC      drivers/ras/debugfs.o
+  CC [M]  drivers/hid/hid-uclogic-params.o
+  CC      drivers/android/binder.o
+  AR      drivers/iio/built-in.a
+  AR      drivers/nvmem/layouts/built-in.a
+  CC      drivers/nvmem/core.o
+  AR      drivers/ras/built-in.a
+  CC      drivers/hid/wacom_wac.o
+  CC      drivers/android/binder_alloc.o
+  AR      drivers/nvmem/built-in.a
+  CC      drivers/hid/wacom_sys.o
+  CC      drivers/gnss/core.o
+  CC      drivers/interconnect/qcom/icc-common.o
+  CC      drivers/hid/hid-wiimote-core.o
+  AR      drivers/interconnect/qcom/built-in.a
+  CC      drivers/interconnect/core.o
+  AR      drivers/gnss/built-in.a
+SUSFS Inline: missing ksu_setup_preinit_file call in fs/exec.c
+SUSFS Inline: missing ksu_preinit_handle_post_execveat call in fs/exec.c
+../drivers/kernelsu/Kbuild:157: *** SUSFS Inline hook-site check failed.  Stop.
+make[4]: *** [../scripts/Makefile.build:480: drivers/kernelsu] Error 2
+  CC      drivers/android/android_debug_symbols.o
+make[4]: *** Waiting for unfinished jobs....
+  CC      drivers/hid/hid-wiimote-modules.o
+  CC      drivers/interconnect/bulk.o
+  CC      drivers/android/vendor_hooks.o
+  CC      drivers/hid/hid-wiimote-debug.o
+  CC      drivers/android/debug_kinfo.o
+  CC      drivers/interconnect/debugfs-client.o
+  AR      drivers/hid/built-in.a
+  CC      drivers/android/wrapfd.o
+  AR      drivers/interconnect/built-in.a
+  AR      drivers/android/built-in.a
+make[3]: *** [../scripts/Makefile.build:480: drivers] Error 2
+make[2]: *** [/home/runner/work/A05-kernelsu-GKI-6.6--for-customROM/A05-kernelsu-GKI-6.6--for-customROM/k/Makefile:1998: .] Error 2
+make[1]: *** [/home/runner/work/A05-kernelsu-GKI-6.6--for-customROM/A05-kernelsu-GKI-6.6--for-customROM/k/Makefile:252: __sub-make] Error 2
+make[1]: Leaving directory '/home/runner/work/A05-kernelsu-GKI-6.6--for-customROM/A05-kernelsu-GKI-6.6--for-customROM/k/out'
+make: *** [Makefile:252: __sub-make] Error 2
